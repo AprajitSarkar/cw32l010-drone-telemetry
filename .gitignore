@@ -1,0 +1,21 @@
+# Local secrets (copy esp32_bridge/swd_dump/wifi_config.example.h -> wifi_config.h)
+wifi_config.h
+
+# Toolchains & build artifacts
+toolchain/
+firmware/toolchain/
+**/build/
+*.o
+*.d
+*.su
+*.map
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Arduino IDE / OS noise
+*.tmp
+.DS_Store
+Thumbs.db
