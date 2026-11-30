@@ -1,23 +1,24 @@
 #include "cw32l010.h"
 
 /*
- * Bidirectional Real-Time Telemetry + Control Hook v3 (Linked at 0x0000C800)
+ * Bidirectional Real-Time Telemetry + Control Hook v4 (Linked at 0x0000C800)
  * Called from 0xA64E whenever CW32L010 active flag [0x20000BDB] != 0.
  * - Restart-safe: auto-verifies UART1 clocks/AF/CR1 every pass and masks IRQ 0x3964.
- * - 460800 baud 96B packet @ 50 Hz (24-byte burst drain -> < 450 us/loop).
- * - Adds SPL06 Baro Temp (0.01 C), raw Traw, chip ID, LED PWM state, and cmd ACK.
+ * - 460800 baud 102B packet @ 50 Hz (26-byte burst drain -> < 450 us/loop).
+ * - Adds SPL06 Baro Temp (0.01 C), raw Traw, chip ID, LED PWM, cmd ACK, + 4-Dir IR OAS!
  * - Parses 4-byte UART1 RX commands (0xAA 0x55 <cmd> <val>):
  *     'L', 255   -> LED AUTO (stock blink)
  *     'L', 0..100-> LED MANUAL 0..100% via PA02 / ATIM CH1N hardware PWM
  *     'P', 0     -> Soft Standby OFF (motors=0, disarmed, LEDs=0, UART active)
  *     'P', 1     -> Wake / Turn ON
+ *     'O', 0/1   -> OAS flight-avoidance mode OFF/ON
  */
 
 typedef struct __attribute__((packed)) {
     uint8_t  sync0;           /* 0xAA */
     uint8_t  sync1;           /* 0x55 */
     uint8_t  type;            /* 0x54 ('T') */
-    uint8_t  len;             /* 90 (0x5A) payload bytes */
+    uint8_t  len;             /* 96 (0x60) payload bytes */
 
     uint32_t seq;             /* +00..+03 */
     uint32_t uptime_us;       /* +04..+07 (stock 0xB9D8 microsecond timer) */
@@ -49,15 +50,24 @@ typedef struct __attribute__((packed)) {
     uint8_t  led_pct;         /* +88: 0..100 % */
     uint8_t  cmd_ack;         /* +89: increments per valid UART RX command */
 
-    uint16_t crc16;           /* +90..+91: Modbus CRC16 over bytes 2..93 */
-} DroneUartPktV3_t;
+    uint8_t  oas_status;      /* +90: bit0=conn, bit1=avoid_en, bit2=pb07_lvl, bit3=alive_hb */
+    uint8_t  oas_dirs;        /* +91: [3:0]=live raw bits, [7:4]=latched avoid bits (0xBF3) */
+    uint8_t  oas_raw0;        /* +92: 0x200003DA (Pit+) */
+    uint8_t  oas_raw1;        /* +93: 0x200003DB (Pit-) */
+    uint8_t  oas_raw2;        /* +94: 0x200003DC (Roll+ / Left) */
+    uint8_t  oas_raw3;        /* +95: 0x200003DD (Roll- / Right) */
 
-_Static_assert(sizeof(DroneUartPktV3_t) == 96U, "DroneUartPktV3_t must be 96 bytes");
+    uint16_t crc16;           /* +96..+97 payload end (+100..+101 total) */
+} DroneUartPktV4_t;
+
+_Static_assert(sizeof(DroneUartPktV4_t) == 102U, "DroneUartPktV4_t must be 102 bytes");
 
 typedef struct {
-    uint32_t magic;       /* 0x484F4F33 ("HOO3") */
+    uint32_t magic;       /* 0x484F4F34 ("HOO4") */
     uint32_t last_us;
     uint32_t seq;
+    uint32_t oas_last_us;
+    uint16_t oas_prev_tick;
     uint16_t btn_latch;
     uint8_t  prev_pwr;
     uint8_t  tx_idx;
@@ -68,11 +78,11 @@ typedef struct {
     uint8_t  cmd_ack;
     uint8_t  rx_state;
     uint8_t  rx_cmd;
-    uint8_t  _pad;
-    uint8_t  tx_buf[104];
-} HookStateV3_t;
+    uint8_t  oas_alive;
+    uint8_t  tx_buf[108];
+} HookStateV4_t;
 
-#define HOOK_STATE ((HookStateV3_t *)0x20000F00UL)
+#define HOOK_STATE ((HookStateV4_t *)0x20000F00UL)
 
 static uint16_t read_btn_mask(void)
 {
@@ -86,7 +96,7 @@ static uint16_t read_btn_mask(void)
     return m;
 }
 
-static void ensure_uart1(HookStateV3_t *s)
+static void ensure_uart1(HookStateV4_t *s)
 {
     uint32_t apb1 = CW_SYSCTRL->APBEN1;
     uint32_t afrl = CW_GPIOA->AFRL;
@@ -112,7 +122,7 @@ static void ensure_uart1(HookStateV3_t *s)
     }
 }
 
-static void poll_uart1_rx(HookStateV3_t *s)
+static void poll_uart1_rx(HookStateV4_t *s)
 {
     uint32_t isr = CW_UART1->ISR;
     if (isr & ((1UL << 8) | (1UL << 10) | (1UL << 11))) {
@@ -157,6 +167,14 @@ static void poll_uart1_rx(HookStateV3_t *s)
                     s->soft_off = 0U;
                 }
                 s->cmd_ack++;
+            } else if (s->rx_cmd == 0x4FU) { /* 'O' OAS flight avoid enable/disable */
+                if (b == 0U) {
+                    *(volatile uint8_t *)0x20000BF0UL = 0U;
+                    *(volatile uint8_t *)0x20000BF3UL = 0U;
+                } else if (b == 1U && *(volatile uint8_t *)0x20000BF5UL) {
+                    *(volatile uint8_t *)0x20000BF0UL = 1U;
+                }
+                s->cmd_ack++;
             }
             s->rx_state = 0U;
             break;
@@ -164,7 +182,7 @@ static void poll_uart1_rx(HookStateV3_t *s)
     }
 }
 
-static void apply_led_and_power(HookStateV3_t *s)
+static void apply_led_and_power(HookStateV4_t *s)
 {
     if (s->soft_off) {
         volatile uint8_t *bc4 = (volatile uint8_t *)0x20000BC4UL;
@@ -233,9 +251,9 @@ static int16_t compute_baro_temp_x100(int32_t *out_traw, uint8_t *out_chip)
     return 0;
 }
 
-static void build_packet(HookStateV3_t *s, uint32_t now_us, uint16_t cur_btn)
+static void build_packet(HookStateV4_t *s, uint32_t now_us, uint16_t cur_btn)
 {
-    DroneUartPktV3_t *p = (DroneUartPktV3_t *)s->tx_buf;
+    DroneUartPktV4_t *p = (DroneUartPktV4_t *)s->tx_buf;
     volatile uint32_t *acc_f  = (volatile uint32_t *)0x200005B0UL;
     volatile uint32_t *gyr_f  = (volatile uint32_t *)0x200005CCUL;
     volatile uint32_t *euler  = (volatile uint32_t *)0x200004C4UL;
@@ -245,7 +263,7 @@ static void build_packet(HookStateV3_t *s, uint32_t now_us, uint16_t cur_btn)
     p->sync0     = 0xAAU;
     p->sync1     = 0x55U;
     p->type      = 0x54U;
-    p->len       = 90U;
+    p->len       = 96U;
     p->seq       = ++s->seq;
     p->uptime_us = now_us;
 
@@ -313,8 +331,29 @@ static void build_packet(HookStateV3_t *s, uint32_t now_us, uint16_t cur_btn)
     p->led_pct   = s->soft_off ? 0U : s->led_pct;
     p->cmd_ack   = s->cmd_ack;
 
+    volatile uint8_t *oas_bytes = (volatile uint8_t *)0x200003DAUL;
+    uint8_t conn = (*(volatile uint8_t *)0x20000BF5UL) ? 1U : 0U;
+    uint8_t en   = (*(volatile uint8_t *)0x20000BF0UL) ? 1U : 0U;
+    uint8_t pb7  = (CW_GPIOB->IDR & (1UL << 7)) ? 1U : 0U;
+    uint8_t rbits = 0U;
+    if (conn) {
+        for (uint8_t k = 0; k < 4U; k++) {
+            int8_t v = (int8_t)oas_bytes[k];
+            if (v >= 15 && v <= 22) {
+                rbits |= (uint8_t)(1U << k);
+            }
+        }
+    }
+    uint8_t lbits = conn ? ((*(volatile uint8_t *)0x20000BF3UL) & 0x0FU) : 0U;
+    p->oas_status = (uint8_t)(conn | (en << 1) | (pb7 << 2) | (s->oas_alive ? 8U : 0U));
+    p->oas_dirs   = (uint8_t)(rbits | (lbits << 4));
+    p->oas_raw0   = oas_bytes[0];
+    p->oas_raw1   = oas_bytes[1];
+    p->oas_raw2   = oas_bytes[2];
+    p->oas_raw3   = oas_bytes[3];
+
     uint16_t crc = 0xFFFFU;
-    for (int i = 2; i < 94; i++) {
+    for (int i = 2; i < 100; i++) {
         crc ^= (uint16_t)s->tx_buf[i];
         for (int b = 0; b < 8; b++) {
             crc = (crc & 1U) ? ((crc >> 1) ^ 0xA001U) : (crc >> 1);
@@ -322,7 +361,7 @@ static void build_packet(HookStateV3_t *s, uint32_t now_us, uint16_t cur_btn)
     }
     p->crc16  = crc;
     s->tx_idx = 0U;
-    s->tx_len = 96U;
+    s->tx_len = 102U;
 }
 
 __attribute__((section(".text.entry")))
@@ -331,27 +370,30 @@ void tele_hook_entry(void)
     /* 1. Call original stock housekeeping (0x8898) */
     ((void (*)(void))(0x00008898UL | 1UL))();
 
-    HookStateV3_t *s = HOOK_STATE;
-    if (s->magic != 0x484F4F33UL) {
-        s->magic     = 0x484F4F33UL;
-        s->last_us   = 0UL;
-        s->seq       = 0UL;
-        s->btn_latch = 0U;
-        s->prev_pwr  = 0U;
-        s->tx_idx    = 0U;
-        s->tx_len    = 0U;
-        s->led_mode  = 0U;
-        s->led_pct   = 100U;
-        s->soft_off  = 0U;
-        s->cmd_ack   = 0U;
-        s->rx_state  = 0U;
-        s->rx_cmd    = 0U;
+    HookStateV4_t *s = HOOK_STATE;
+    if (s->magic != 0x484F4F34UL) {
+        s->magic         = 0x484F4F34UL;
+        s->last_us       = 0UL;
+        s->seq           = 0UL;
+        s->oas_last_us   = 0UL;
+        s->oas_prev_tick = 0U;
+        s->btn_latch     = 0U;
+        s->prev_pwr      = 0U;
+        s->tx_idx        = 0U;
+        s->tx_len        = 0U;
+        s->led_mode      = 0U;
+        s->led_pct       = 100U;
+        s->soft_off      = 0U;
+        s->cmd_ack       = 0U;
+        s->rx_state      = 0U;
+        s->rx_cmd        = 0U;
+        s->oas_alive     = 0U;
     }
 
     /* 2. Auto-verify & repair UART1 clocks / PA07+PA08 AF1 / mask stock IRQ */
     ensure_uart1(s);
 
-    /* 3. Process incoming bidirectional UART1 commands (LED / Power) */
+    /* 3. Process incoming bidirectional UART1 commands (LED / Power / OAS) */
     poll_uart1_rx(s);
 
     /* 4. Apply LED brightness / mode & Soft-Standby safety */
@@ -361,15 +403,28 @@ void tele_hook_entry(void)
     uint16_t cur_btn = read_btn_mask();
     s->btn_latch |= cur_btn;
 
-    /* 6. Snapshot full telemetry at 50 Hz (20,000 us) */
+    /* 6. Monitor PB07 OAS pulse counter (0x200003D8) to detect live connect/unplug */
     uint32_t now_us = ((uint32_t (*)(void))(0x0000B9D8UL | 1UL))();
+    uint16_t oas_tick = *(volatile uint16_t *)0x200003D8UL;
+    if (oas_tick < s->oas_prev_tick) {
+        s->oas_last_us = now_us;
+        s->oas_alive   = 1U;
+    } else if (s->oas_alive && (uint32_t)(now_us - s->oas_last_us) > 2500000UL) {
+        s->oas_alive = 0U;
+        *(volatile uint8_t *)0x20000BF5UL = 0U;
+        *(volatile uint8_t *)0x20000BF3UL = 0U;
+        *(volatile uint32_t *)0x200003DAUL = 0UL;
+    }
+    s->oas_prev_tick = oas_tick;
+
+    /* 7. Snapshot full telemetry at 50 Hz (20,000 us) */
     if (s->tx_idx >= s->tx_len && (uint32_t)(now_us - s->last_us) >= 20000UL) {
         s->last_us = now_us;
         build_packet(s, now_us, cur_btn);
     }
 
-    /* 7. Fast 24-byte burst TX drain (~5 loop passes -> true 50.0 Hz) */
-    uint8_t burst = 24U;
+    /* 8. Fast 26-byte burst TX drain (~4 loop passes -> true 50.0 Hz) */
+    uint8_t burst = 26U;
     while (s->tx_idx < s->tx_len && burst--) {
         uint32_t spin = 1200U;
         while (!(CW_UART1->ISR & 1UL) && --spin) {
